@@ -7,15 +7,19 @@
  *  - initStandalone()  非 React 独立入口（登录页 bookmarklet 使用）
  */
 import { useEffect, useState, type ReactNode } from "react";
-import { startEngine, stopEngine, setEngineEnabled } from "./engine";
+import { startEngine, setEngineEnabled } from "./engine";
 import { getEnabled, setEnabled as persistEnabled, onChange as onStorageChange } from "./storage";
 import { zhCnDictionary } from "./dictionary/zh-cn";
 
+/** 启动翻译引擎（幂等）。从工具栏按钮与侧边栏面板两处都调用，
+ *  确保任一槽位挂载即可启用翻译，且路由切换卸载组件时不会误停引擎。 */
+function ensureEngineStarted(): void {
+  startEngine({ dictionary: zhCnDictionary });
+}
 
 export function ZhCnOverlay(): null {
   useEffect(() => {
-    startEngine({ dictionary: zhCnDictionary });
-    return () => stopEngine(false);
+    ensureEngineStarted();
   }, []);
   return null;
 }
@@ -47,10 +51,15 @@ export function ZhToggle(): ReactNode {
   const [on, setOn] = useState<boolean>(() => getEnabled());
   const [hover, setHover] = useState(false);
 
-  useEffect(() => onStorageChange((v) => setOn(v)), []);
+  useEffect(() => {
+    ensureEngineStarted();
+    return onStorageChange((v) => setOn(v));
+  }, []);
 
   const toggle = () => {
     const next = !on;
+    // 保证引擎已启动并持有词典后再切换，避免首次点击无效
+    ensureEngineStarted();
     persistEnabled(next);
     setEngineEnabled(next);
     setOn(next);
@@ -77,5 +86,5 @@ export function ZhToggle(): ReactNode {
  * 用法见 README 的 bookmarklet。
  */
 export function initStandalone(): void {
-  startEngine({ dictionary: zhCnDictionary });
+  ensureEngineStarted();
 }

@@ -1,6 +1,6 @@
 {
   "name": "paperclip-zh-cn",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "type": "module",
   "description": "Paperclip UI 汉化插件 — 全局中文翻译覆写层，覆盖所有页面并兼容上游更新",
@@ -14,6 +14,9 @@
     "dev": "node ./esbuild.config.mjs --watch",
     "test": "vitest run",
     "extract:strings": "node ./scripts/extract-strings.mjs",
+    "extract:strings:ast": "node ./scripts/extract-strings-ast.mjs",
+    "translate:missing": "node ./scripts/translate-missing.mjs",
+    "dict:fix": "node ./scripts/fix-machine-dict.mjs",
     "coverage:report": "node ./scripts/coverage-report.mjs"
   },
   "dependencies": {

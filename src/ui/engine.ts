@@ -5,10 +5,14 @@
  *  1. 挂载点：sidebarPanel 槽位在每个已登录页面渲染，组件挂载时调用 startEngine。
  *  2. MutationObserver 监听 document.body（childList + characterData + 目标属性），
  *     经 requestAnimationFrame 批量处理新增/变化节点。
- *  3. 文本节点：整节点归一化后查词典，命中则整体替换为中文。
- *  4. 属性节点：placeholder / title / aria-label / alt 的取值查词典替换。
+ *  3. 文本节点：整节点归一化后查词典，命中则整体替换为中文；记录原文与译文，
+ *     支持 React 重渲染把节点改回英文时自动重新翻译，关闭开关时可准确还原。
+ *  4. 属性节点：placeholder / title / aria-label / alt 的取值查词典替换，
+ *     支持 React 更新属性后重新翻译。
  *  5. document.title：定时（800ms）同步一次，覆盖页面标题。
  *  6. 关闭开关时：逐节点还原英文并停止观察（stopEngine(true)）。
+ *  7. 跳过用户输入区域（contenteditable/textarea）与 data-zh-skip 标记的元素，
+ *     词典仅做整节点精确匹配，避免误伤 Issue 正文、代码块等用户内容。
  *
  * 上游兼容：词典以"英文原文"为 key，未收录的文案自动保持英文（优雅降级）。
  */
@@ -25,13 +29,24 @@ export interface EngineOptions {
 }
 
 const ATTR_NAMES = ["placeholder", "title", "aria-label", "alt"] as const;
-// 注意：INPUT/TEXTAREA/SELECT 不在跳过列表中 —— placeholder/option 文案需要翻译；
-  // 它们没有需要翻译的文本节点（value 属性不参与翻译）。
+// 注意：INPUT 不在跳过列表中 —— placeholder 文案需要翻译；
+// 它没有需要翻译的文本节点（value 属性不参与翻译）。
 const SKIP_TAGS = new Set([
   "SCRIPT", "STYLE", "NOSCRIPT", "CODE", "PRE", "SVG", "MATH", "IFRAME", "CANVAS",
 ]);
+// 文本节点额外跳过 TEXTAREA（其内容属于用户输入）；属性仍允许翻译 placeholder。
+const TEXT_SKIP_TAGS = new Set([...SKIP_TAGS, "TEXTAREA"]);
 const SKIP_ATTR = "data-zh-skip";
-const PROCESSED_ATTR = "data-zh-done";
+const SKIP_SELECTOR = `[${SKIP_ATTR}], [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]`;
+
+interface TextRecord {
+  orig: string;
+  zh: string;
+}
+interface AttrRecord {
+  orig: string;
+  zh: string;
+}
 
 let compiled: CompiledDict | null = null;
 let enabled = false;
@@ -40,19 +55,15 @@ let rafId: number | null = null;
 let pendingMutations: MutationRecord[] = [];
 let untranslated = new Map<string, number>(); // 未命中统计（调试）
 
-/** 已翻译文本节点 → 原文（强引用，用于还原） */
-const textRegistry = new Map<Text, string>();
-/** 已翻译属性的元素 → { attr: 原文 } */
-const attrRegistry = new Map<Element, Record<string, string>>();
-/** 观察期内的去重（关闭开关时整体重建） */
-let seenText = new WeakSet<Text>();
-// [DEBUG] 命中统计
-let debugHits = 0;
-let debugSetCalls = 0;
+/** 已翻译文本节点 → { 原文, 译文 }（强引用，用于还原/重译） */
+let textRegistry = new Map<Text, TextRecord>();
+/** 已翻译属性的元素 → { attr: { 原文, 译文 } } */
+let attrRegistry = new Map<Element, Record<string, AttrRecord>>();
 
 let titleOriginal: string | null = null;
 let titleTimer: ReturnType<typeof setInterval> | null = null;
 let unlistenStorage: (() => void) | null = null;
+let originalHtmlLang: string | null = null;
 
 // ---------------------------------------------------------------------------
 // 判定与改写
@@ -63,51 +74,72 @@ function isSkippedElement(el: Element | null): boolean {
   if (el.hasAttribute(SKIP_ATTR)) return true;
   const tag = el.tagName;
   if (SKIP_TAGS.has(tag)) return true;
-  // 纯装饰性/图形内容
   if (tag === "IMG" && !el.getAttribute("alt")) return true;
   return false;
 }
 
+function isInSkippedSubtree(el: Element | null): boolean {
+  if (!el) return false;
+  if (isSkippedElement(el)) return true;
+  return Boolean(el.closest(SKIP_SELECTOR));
+}
+
 function translateTextNode(node: Text): boolean {
-  if (seenText.has(node)) return false;
-  if (isSkippedElement(node.parentElement)) return false;
+  const parent = node.parentElement;
+  if (parent && (TEXT_SKIP_TAGS.has(parent.tagName) || parent.closest(SKIP_SELECTOR))) {
+    return false;
+  }
   const raw = node.nodeValue ?? "";
+  const rec = textRegistry.get(node);
+  // 当前内容仍是我们的译文：无需处理
+  if (rec && raw === rec.zh) return false;
   const zh = compiled ? lookupText(compiled, raw) : null;
   if (zh === null || zh === raw) {
-    if (untranslated.size < 5000 && raw.trim().length > 1 && !/^[\d\s.,%()\-\/]+$/.test(raw.trim())) {
+    if (rec) textRegistry.delete(node);
+    const trimmed = raw.trim();
+    if (
+      untranslated.size < 5000 &&
+      trimmed.length > 1 &&
+      !/^[\d\s.,%()\-\/]+$/.test(trimmed)
+    ) {
       untranslated.set(raw, (untranslated.get(raw) ?? 0) + 1);
     }
     return false;
   }
-  textRegistry.set(node, raw);
+  textRegistry.set(node, { orig: raw, zh });
   node.nodeValue = zh;
-  seenText.add(node);
   return true;
 }
 
 function translateElementAttrs(el: Element): void {
-  if (isSkippedElement(el)) return;
-  if (el.hasAttribute(PROCESSED_ATTR)) return;
+  if (isInSkippedSubtree(el)) return;
+  const existing = attrRegistry.get(el);
+  const originals: Record<string, AttrRecord> = existing ? { ...existing } : {};
   let touched = false;
-  const originals: Record<string, string> = {};
   for (const name of ATTR_NAMES) {
     if (!el.hasAttribute(name)) continue;
     const value = el.getAttribute(name) ?? "";
+    const rec = originals[name];
+    // 仍是我们的译文，跳过（避免自触发循环）
+    if (rec && value === rec.zh) continue;
     const zh = compiled ? lookupAttrValue(compiled, value) : null;
     if (zh !== null && zh !== value) {
-      originals[name] = value;
+      originals[name] = { orig: value, zh };
       el.setAttribute(name, zh);
+      touched = true;
+    } else if (rec) {
+      // React 把属性改回了英文/其它值且无法翻译，移除旧记录
+      delete originals[name];
       touched = true;
     }
   }
   if (touched) {
-    attrRegistry.set(el, originals);
-    el.setAttribute(PROCESSED_ATTR, "1");
+    if (Object.keys(originals).length > 0) attrRegistry.set(el, originals);
+    else attrRegistry.delete(el);
   }
 }
 
 function lookupAttrValue(compiledDict: CompiledDict, value: string): string | null {
-  // 属性值可能带后缀（如 "New issue" 里无后缀），直接查
   return lookupText(compiledDict, value);
 }
 
@@ -118,7 +150,13 @@ function walk(root: Node): void {
   }
   if (root.nodeType === Node.ELEMENT_NODE) {
     const el = root as Element;
-    if (isSkippedElement(el)) return;
+    if (isInSkippedSubtree(el)) return;
+    const tag = el.tagName;
+    if (TEXT_SKIP_TAGS.has(tag)) {
+      // 文本内容跳过，但 placeholder 等属性仍可翻译
+      translateElementAttrs(el);
+      return;
+    }
     translateElementAttrs(el);
   }
   // 同时遍历元素与文本：元素节点翻译属性，文本节点翻译内容
@@ -128,9 +166,11 @@ function walk(root: Node): void {
     {
       acceptNode(node) {
         if (node.nodeType === Node.ELEMENT_NODE) {
-          return isSkippedElement(node as Element)
-            ? NodeFilter.FILTER_REJECT
-            : NodeFilter.FILTER_ACCEPT;
+          const el = node as Element;
+          if (isSkippedElement(el) || el.closest(SKIP_SELECTOR)) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          return NodeFilter.FILTER_ACCEPT;
         }
         return isSkippedElement((node as Text).parentElement)
           ? NodeFilter.FILTER_REJECT
@@ -196,11 +236,22 @@ function syncTitle(): void {
   if (zh !== null) document.title = zh;
 }
 
+function applyHtmlLang(): void {
+  if (typeof document === "undefined") return;
+  const html = document.documentElement;
+  if (!html) return;
+  if (originalHtmlLang === null) originalHtmlLang = html.getAttribute("lang") ?? "";
+  if (enabled && compiled) html.setAttribute("lang", "zh-CN");
+  else if (originalHtmlLang !== null) {
+    if (originalHtmlLang) html.setAttribute("lang", originalHtmlLang);
+    else html.removeAttribute("lang");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 生命周期
 // ---------------------------------------------------------------------------
 
-/** 启动引擎（幂等）。 */
 function pruneDetached(): void {
   for (const node of textRegistry.keys()) {
     if (!node.isConnected) textRegistry.delete(node);
@@ -215,11 +266,13 @@ export function startEngine(options: EngineOptions): void {
   enabled = getEnabled();
   const root = document.body ?? document.documentElement;
   if (!root) return;
-  // 剪枝已脱离文档的节点，避免内存增长
+  applyHtmlLang();
   pruneDetached();
-  // 初始全量扫描
-  walk(root);
-  syncTitle();
+  // 初始全量扫描（仅在开启中文时；英文偏好刷新后应保持英文）
+  if (enabled) {
+    walk(root);
+    syncTitle();
+  }
   if (observer) observer.disconnect();
   observer = new MutationObserver((records) => {
     if (!enabled) return;
@@ -259,26 +312,31 @@ export function stopEngine(restore: boolean): void {
     titleTimer = null;
   }
   if (restore && enabled) {
-    for (const [node, original] of textRegistry) {
-      if (node.nodeValue !== original) node.nodeValue = original;
-    }
-    for (const [el, originals] of attrRegistry) {
-      for (const [name, original] of Object.entries(originals)) {
-        el.setAttribute(name, original);
-      }
-      el.removeAttribute(PROCESSED_ATTR);
-    }
+    restoreAll();
   }
   if (restore) {
-    // 仅在"还原"语义下清空：已还原的原文不再需要。
     textRegistry.clear();
     attrRegistry.clear();
-    seenText = new WeakSet();
   }
-  // 注意：restore=false（组件卸载/StrictMode 重挂）时保留 registry，
-  // 这样随后的 startEngine 依然能拿到原文用于关闭开关时的还原。
   enabled = false;
   compiled = null;
+  applyHtmlLang();
+}
+
+function restoreAll(): void {
+  for (const [node, rec] of textRegistry) {
+    if (node.nodeValue === rec.zh) node.nodeValue = rec.orig;
+  }
+  for (const [el, attrs] of attrRegistry) {
+    for (const [name, rec] of Object.entries(attrs)) {
+      if (el.getAttribute(name) === rec.zh) el.setAttribute(name, rec.orig);
+    }
+  }
+  textRegistry.clear();
+  attrRegistry.clear();
+  if (titleOriginal !== null && document.title !== titleOriginal) {
+    document.title = titleOriginal;
+  }
 }
 
 /** 切换开关（由 storage 事件或切换按钮调用）。 */
@@ -286,29 +344,15 @@ export function setEngineEnabled(next: boolean): void {
   if (next === enabled) return;
   if (next) {
     enabled = true;
+    applyHtmlLang();
     if (compiled) {
-      // 重新翻译当前 DOM
       walk(document.body ?? document.documentElement);
       syncTitle();
     }
   } else {
-    // 还原为英文
-    for (const [node, original] of textRegistry) {
-      if (node.nodeValue !== original) node.nodeValue = original;
-    }
-    for (const [el, originals] of attrRegistry) {
-      for (const [name, original] of Object.entries(originals)) {
-        el.setAttribute(name, original);
-      }
-      el.removeAttribute(PROCESSED_ATTR);
-    }
-    textRegistry.clear();
-    attrRegistry.clear();
-    seenText = new WeakSet();
+    restoreAll();
     enabled = false;
-    if (titleOriginal !== null && document.title !== titleOriginal) {
-      document.title = titleOriginal;
-    }
+    applyHtmlLang();
   }
 }
 
